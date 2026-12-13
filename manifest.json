@@ -1,0 +1,131 @@
+{
+  "id": "ui-gauge",
+  "name": "UI Gauge",
+  "version": "1.0.0",
+  "description": "Steer UI-generating agents toward the user's taste: generate marked-up HTML pages in a temp agent session, give per-element feedback (like a document review), and compose a per-folder UI preference prompt — toggleable onto every chat session in a folder — with starred-element screenshots agents fetch as visual references.",
+  "concurrency": 4,
+  "capabilities": [
+    "store",
+    "sessions-read",
+    "sessions-write",
+    "projects",
+    "models",
+    "user-authority"
+  ],
+  "hooks": [
+    "mcp.tool.invoke",
+    "timer.tick",
+    "session.agent.ended",
+    "session.message.before",
+    "http.request.before",
+    "http.request.authed"
+  ],
+  "mcp_tools": [
+    {
+      "name": "ui_gauge_submit_page",
+      "description": "Submit ONE generated UI page: a complete self-contained HTML document (all CSS inline, no JavaScript, no external resources, max 180000 chars) whose meaningful regions each carry data-uig-id (unique kebab-case) and data-uig-label (short human label) attributes, plus the matching elements list and short design_notes. The user reviews it element by element on the UI Gauge page; their feedback becomes the UI preference prompt future sessions receive. Used by the page's Generate sessions; callable by any agent asked to produce a ui-gauge page.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "html": {
+            "type": "string",
+            "description": "The complete HTML document (inline CSS, no JS, ≤180000 chars, data-uig-id/data-uig-label on every marked element)."
+          },
+          "elements": {
+            "type": "array",
+            "description": "Every marked element, matching the data-uig-id attributes exactly (max 40).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "The element's data-uig-id (kebab-case, unique)."
+                },
+                "label": {
+                  "type": "string",
+                  "description": "Short human label, e.g. \"Metric summary cards\"."
+                },
+                "kind": {
+                  "type": "string",
+                  "description": "Optional coarse kind: header, nav, card, form, table, …"
+                }
+              },
+              "required": ["id", "label"],
+              "additionalProperties": false
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "Short title for the page."
+          },
+          "design_notes": {
+            "type": "string",
+            "description": "2-4 sentences on the chosen design direction."
+          }
+        },
+        "required": ["html", "elements", "name"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_gauge_prefs",
+      "description": "The composed UI taste profile: Do/Avoid directives distilled from the user's per-element feedback on generated pages, plus the list of starred reference screenshots (fetch with ui_gauge_reference_image). Sessions in a folder where the user enabled the prompt already receive it automatically; call this when you want it explicitly (e.g. from a worker) or to check the current state before building UI.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_gauge_reference_image",
+      "description": "One starred element's screenshot (base64 + mime type) — the user marked it as a visual reference for how UI should look. Ids come from ui_gauge_prefs or the injected UI-taste prompt. Fetch one or two relevant references before designing similar UI, not all of them.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Reference id, e.g. \"page-…:metric-cards\"."
+          }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ui_gauge_history",
+      "description": "Generated UI pages (newest first, max 25) with the user's per-element feedback: verdicts, comments, stars. Use it to see what was already tried and how the user reacted before generating or proposing new UI.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "routes": {
+    "public": [{ "method": "GET", "path": "/plugin-api/v1/ui-gauge" }],
+    "authed": [
+      { "method": "GET", "path": "/api/plugin-ui/ui-gauge/state" },
+      { "method": "GET", "path": "/api/plugin-ui/ui-gauge/pickers" },
+      { "method": "POST", "path": "/api/plugin-ui/ui-gauge/generate" },
+      { "method": "POST", "path": "/api/plugin-ui/ui-gauge/feedback" },
+      { "method": "POST", "path": "/api/plugin-ui/ui-gauge/shots" },
+      { "method": "POST", "path": "/api/plugin-ui/ui-gauge/folders" },
+      { "method": "GET", "path": "/api/plugin-ui/ui-gauge/pages/:id/html" },
+      { "method": "POST", "path": "/api/plugin-ui/ui-gauge/pages/:id/delete" },
+      { "method": "GET", "path": "/api/plugin-ui/ui-gauge/shots/:id" }
+    ]
+  },
+  "ui": {
+    "items": [
+      {
+        "kind": "sidebar",
+        "id": "ui-gauge",
+        "label": "UI Gauge",
+        "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m12 14 4-4\"/><path d=\"M3.34 19a10 10 0 1 1 17.32 0\"/></svg>",
+        "path": "/plugin-api/v1/ui-gauge"
+      }
+    ]
+  }
+}

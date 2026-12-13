@@ -132,24 +132,29 @@ pub fn store_delete(collection: &str, key: &str) {
         &json!({ "collection": collection, "key": key }),
     );
 }
+/// Collection of the cross-instance lease document (key [`LOCK_KEY`]).
+pub const LOCKS_COLLECTION: &str = "locks";
+pub const LOCK_KEY: &str = "store";
+/// Lease age after which another instance may steal it. Above the 15 s call
+/// deadline (manifest default), so a live holder is never stolen; a holder
+/// killed at its deadline leaks the lease for at most this long.
+pub const LOCK_TTL_SECS: u64 = 60;
 
 /// One global mutex around every store read→modify→write. With manifest
 /// `concurrency` > 1 the host runs this plugin's calls on several wasm
 /// instances at once; guest memory can't lock across them, so mutual
-/// exclusion rides on the host store's atomic put-if-absent (peckboard ≥
-/// 0.0.189). `Ok(None)` = contended — surface "busy" to the caller. `f`
-/// must LOAD what it mutates inside the closure.
-#[cfg(target_arch = "wasm32")]
+/// exclusion rides on the host store's atomic put-if-absent. `Ok(None)` =
+/// contended — surface "busy" to the caller. `f` must LOAD what it mutates
+/// inside the closure. A denied or failed lease call fails the call (never
+/// runs `f` unlocked).
 pub fn try_with_store_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
     let acquired = call_host(
         HostFn::StorePutIfAbsent,
         &json!({
-            "collection": "locks",
-            "key": "store",
+            "collection": LOCKS_COLLECTION,
+            "key": LOCK_KEY,
             "data": { "at": clock() },
-            // Above the 30s call budget generate calls can use, so a live
-            // holder is never stolen; a trapped one leaks ≤ 60s.
-            "ttl_secs": 60,
+            "ttl_secs": LOCK_TTL_SECS,
         }),
     )?
     .get("acquired")
@@ -159,20 +164,35 @@ pub fn try_with_store_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<O
         return Ok(None);
     }
     let out = f();
-    store_delete("locks", "store");
+    store_delete(LOCKS_COLLECTION, LOCK_KEY);
     out.map(Some)
 }
 
-/// Host builds (unit tests) are single-threaded pure logic — no lease.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn try_with_store_lock<T>(f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
-    f().map(Some)
+/// Attempts and pause of [`with_store_lock_waiting`]: up to ~5 s, well inside
+/// the 15 s call deadline.
+pub const LOCK_WAIT_ATTEMPTS: u32 = 50;
+pub const LOCK_WAIT_PAUSE_MS: u64 = 100;
+
+/// [`try_with_store_lock`] for notification hooks, which have no caller to
+/// tell "busy": retry while another instance holds the lease (holders are
+/// short store sequences), then give up with [`BUSY_MSG`].
+pub fn with_store_lock_waiting<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for attempt in 0..LOCK_WAIT_ATTEMPTS {
+        if attempt > 0 {
+            crate::host::pause_ms(LOCK_WAIT_PAUSE_MS);
+        }
+        if let Some(v) = try_with_store_lock(&mut f)? {
+            return Ok(v);
+        }
+    }
+    Err(BUSY_MSG.to_string())
 }
 
 /// The user-facing form of lease contention.
 pub const BUSY_MSG: &str = "another ui-gauge update is in flight — try again in a moment";
 
-/// Host-supplied clock, stored on `timer.tick` (wasm has no time source).
+/// Host-supplied clock, stored on `timer.tick` (records are stamped with the
+/// last tick's time; unchanged from the Extism build).
 pub fn set_clock(now: &str) {
     let _ = store_put(ENGINE_COLLECTION, "clock", json!({ "now": now }));
 }
@@ -185,16 +205,20 @@ pub fn clock() -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
-/// Monotonic-enough id: clock second + atomic counter (sorts by time).
+/// Id that sorts by time: clock digits + this instance's counter + a random
+/// suffix. The counter is per instance (each instance of the pool has its
+/// own memory), so two instances within one clock tick would mint the same
+/// `<prefix>-<clock>-<n>`; the suffix keeps them apart.
 pub fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let compact: String = clock().chars().filter(|c| c.is_ascii_digit()).collect();
-    format!("{prefix}-{compact}-{n:04}")
+    format!(
+        "{prefix}-{compact}-{n:04}-{:08x}",
+        crate::host::random_u32()
+    )
 }
-
-// ── Loading ───────────────────────────────────────────────────────────
 
 pub fn pages() -> Vec<Page> {
     let mut out: Vec<Page> = store_list(PAGES_COLLECTION)
@@ -719,5 +743,74 @@ mod tests {
         let long = "x".repeat(400);
         let c = clip(&long, 300);
         assert!(c.chars().count() == 301 && c.ends_with('…'));
+    }
+
+    use crate::host::fake;
+
+    #[test]
+    fn the_lease_excludes_a_second_holder_and_is_released_after_an_error() {
+        // Another instance holds the lease: the closure never runs.
+        fake::put(LOCKS_COLLECTION, LOCK_KEY, json!({ "at": "x" }));
+        let mut ran = false;
+        let out = try_with_store_lock(|| {
+            ran = true;
+            Ok(1)
+        })
+        .unwrap();
+        assert!(out.is_none() && !ran);
+        assert!(
+            fake::get(LOCKS_COLLECTION, LOCK_KEY).is_some(),
+            "not ours to free"
+        );
+
+        // Free: runs, and the lease is gone again even when `f` fails.
+        fake::call(
+            HostFn::StoreDelete,
+            &json!({ "collection": LOCKS_COLLECTION, "key": LOCK_KEY }),
+        )
+        .unwrap();
+        assert_eq!(try_with_store_lock(|| Ok(2)).unwrap(), Some(2));
+        assert!(fake::get(LOCKS_COLLECTION, LOCK_KEY).is_none());
+        let err = try_with_store_lock(|| -> Result<(), String> { Err("boom".into()) });
+        assert_eq!(err.unwrap_err(), "boom");
+        assert!(fake::get(LOCKS_COLLECTION, LOCK_KEY).is_none());
+        let lease = &fake::calls_to("store_put_if_absent")[0];
+        assert_eq!(lease["collection"], "locks");
+        assert_eq!(lease["key"], "store");
+        assert_eq!(lease["ttl_secs"], LOCK_TTL_SECS);
+    }
+
+    #[test]
+    fn a_denied_lease_fails_the_call_instead_of_running_unlocked() {
+        fake::deny("store_put_if_absent");
+        let mut ran = false;
+        let out = try_with_store_lock(|| {
+            ran = true;
+            Ok(())
+        });
+        assert!(out.unwrap_err().starts_with("denied:"));
+        assert!(!ran);
+    }
+
+    #[test]
+    fn the_waiting_lease_gives_up_busy_while_another_holds_it() {
+        fake::put(LOCKS_COLLECTION, LOCK_KEY, json!({ "at": "x" }));
+        let out = with_store_lock_waiting(|| Ok(()));
+        assert_eq!(out.unwrap_err(), BUSY_MSG);
+        assert_eq!(
+            fake::calls_to("store_put_if_absent").len(),
+            LOCK_WAIT_ATTEMPTS as usize
+        );
+    }
+
+    #[test]
+    fn ids_minted_in_one_tick_differ_and_sort_by_clock() {
+        set_clock("2026-12-13T10:00:00Z");
+        let a = new_id("page");
+        let b = new_id("page");
+        assert_ne!(a, b);
+        assert!(a.starts_with("page-20261213100000-"), "{a}");
+        set_clock("2026-12-13T10:00:01Z");
+        assert!(new_id("page") > b);
     }
 }

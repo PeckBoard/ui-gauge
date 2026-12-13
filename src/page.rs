@@ -65,9 +65,10 @@ pub fn serve_authed(payload: Value) -> Result<Value, String> {
     let rest = path.strip_prefix(API_PREFIX).unwrap_or("");
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
 
-    // Mutating routes with a read→modify→write hold the cross-instance
-    // store lease (manifest `concurrency` > 1 runs calls on several wasm
-    // instances). Contended → a "busy" banner.
+    // Mutating routes with a read→modify→write (or a multi-document change)
+    // hold the cross-instance store lease (manifest `concurrency` 4 runs
+    // calls on several wasm instances). Contended → a "busy" banner. Shots
+    // and folder toggles are single-document writes (last writer wins).
     let locked = |f: &dyn Fn() -> Result<Value, String>| -> Result<Value, String> {
         gauge::try_with_store_lock(f)?.ok_or_else(|| gauge::BUSY_MSG.to_string())
     };
@@ -84,10 +85,12 @@ pub fn serve_authed(payload: Value) -> Result<Value, String> {
                 None => Ok(json_response(404, json!({ "error": "no html" }))),
             }
         }
-        ("POST", ["pages", id, "delete"]) => {
+        // Under the lease: a feedback write racing the delete would leave
+        // orphan feedback documents behind.
+        ("POST", ["pages", id, "delete"]) => locked(&|| {
             gauge::delete_page(id);
             Ok(json_response(200, json!({ "ok": true })))
-        }
+        }),
         ("GET", ["shots", id]) => match gauge::store_get(gauge::SHOTS_COLLECTION, id)? {
             Some(img) => Ok(json_response(200, img)),
             None => Ok(json_response(404, json!({ "error": "no shot" }))),

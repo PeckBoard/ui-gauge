@@ -1,6 +1,6 @@
 [package]
 name = "peckboard-ui-gauge-plugin"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 description = "Steer UI-generating agents toward the user's taste: generate marked-up HTML pages in a temp agent session, give per-element feedback (like a document review), and compose a per-folder UI preference prompt — toggleable onto every chat session in a folder — with starred-element screenshots agents fetch as visual references."
 repository = "https://github.com/PeckBoard/ui-gauge"
@@ -8,16 +8,23 @@ license = "MIT"
 publish = false
 
 [lib]
-# Extism loads plugins as WASM cdylibs. The compiled artifact is
-# `target/wasm32-unknown-unknown/release/peckboard_ui_gauge_plugin.wasm`.
+# A WebAssembly component for wasm32-wasip2; `peck-plugin pack` embeds
+# manifest.json. Artifact:
+# `target/wasm32-wasip2/release/peckboard_ui_gauge_plugin.wasm`.
 crate-type = ["cdylib"]
 
 [dependencies]
-extism-pdk = "1"
+peckboard-plugin-sdk = { git = "https://github.com/PeckBoard/peckboard", tag = "plugin-sdk-v1.0.0-rc.2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Per-instance random suffixes for ids made by concurrent instances
+# (`wasi:random/random` on wasm32-wasip2).
+getrandom = "0.4"
 
 [profile.release]
+# Smaller, self-contained wasm: strip and optimize for size.
 opt-level = "s"
 lto = true
-strip = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

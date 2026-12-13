@@ -5,7 +5,7 @@ Steer UI-generating agents toward **the user's taste** with a
 
 1. **Generate** — on the UI Gauge page, pick a folder + model, optionally
    type a brief ("a settings page" — empty means the agent picks a
-   representative screen), and press *Generate page*. The plugin spawns a
+   representative screen), and press _Generate page_. The plugin spawns a
    temp agent session whose prompt carries every preference recorded so
    far plus a contract: design ONE self-contained HTML page (inline CSS,
    no JS), mark every meaningful region with `data-uig-id` /
@@ -18,8 +18,8 @@ Steer UI-generating agents toward **the user's taste** with a
    starred element is screenshotted client-side (SVG foreignObject →
    canvas, downscaled) and stored as a visual reference.
 3. **Learn** — the **UI preference prompt** is recomputed on every read
-   from all feedback: 👍 lines become *Do* directives, 👎 lines become
-   *Avoid* directives, starred elements are listed as fetchable visual
+   from all feedback: 👍 lines become _Do_ directives, 👎 lines become
+   _Avoid_ directives, starred elements are listed as fetchable visual
    references. The page shows the composed prompt, exactly what feeds
    each line, and a copy button.
 4. **Attach** — toggle the prompt per **folder**. Chat sessions in an
@@ -31,25 +31,36 @@ Steer UI-generating agents toward **the user's taste** with a
 
 ## Tools
 
-| Tool | What it does |
-| ---- | ------------ |
-| `ui_gauge_submit_page` | Submit a generated page: html + element manifest + name + design notes. |
-| `ui_gauge_prefs` | The composed preference prompt + starred reference list. |
-| `ui_gauge_reference_image` | One starred element's screenshot (base64) by id. |
-| `ui_gauge_history` | Generated pages with their per-element feedback, newest first. |
+| Tool                       | What it does                                                            |
+| -------------------------- | ----------------------------------------------------------------------- |
+| `ui_gauge_submit_page`     | Submit a generated page: html + element manifest + name + design notes. |
+| `ui_gauge_prefs`           | The composed preference prompt + starred reference list.                |
+| `ui_gauge_reference_image` | One starred element's screenshot (base64) by id.                        |
+| `ui_gauge_history`         | Generated pages with their per-element feedback, newest first.          |
 
-## Permissions
+## Capabilities
 
-- `provide_mcp_tools` — the four tools above.
-- `data_store` — pages, per-element feedback, screenshots, folder toggles.
-- `user_authority` + `contribute_sidebar` — the UI Gauge page.
-- `session_write` + `session_dispatch` — the temp generation session.
-- `session_prompt_write` — attach/remove the preference block on sessions.
-- `models_read` — the generation model picker.
+A WebAssembly component (Rust SDK); `manifest.json` requests:
 
-Hooks: `mcp.tool.invoke`, `timer.tick` (clock only — WASM has no time
-source; also runs the one-time 0.2.x data sweep), `session.agent.ended`
-(marks a generation that ended without submitting),
+- `store` — pages, per-element feedback, screenshots, folder toggles, the
+  generation state and the cross-instance lease (`locks`).
+- `sessions-write` — the temp generation session (`create_session`,
+  `dispatch_capture`) and the preference block on chat sessions
+  (`set_session_system_prompt`).
+- `sessions-read` — the payloads of `session.agent.ended` and
+  `session.message.before`.
+- `projects` — the folder picker (`list_folders`).
+- `models` — the generation model picker (`list_models`).
+- `user-authority` — the UI Gauge page's signed-in routes.
+
+Declared: the four tools above, the sidebar item, one public route (the
+page) and nine signed-in routes under `/api/plugin-ui/ui-gauge/`. Up to four
+calls run at once (`concurrency` 4); every read→modify→write holds the store
+lease.
+
+Hooks: `mcp.tool.invoke`, `timer.tick` (clock only — records are stamped
+with the last tick's time; also runs the one-time 0.2.x data sweep),
+`session.agent.ended` (marks a generation that ended without submitting),
 `session.message.before` (the per-turn prompt sync),
 `http.request.before` / `http.request.authed` (the page).
 
@@ -57,14 +68,20 @@ source; also runs the one-time 0.2.x data sweep), `session.agent.ended`
 
 ```bash
 ./build.sh
-# → target/wasm32-unknown-unknown/release/peckboard_ui_gauge_plugin.wasm
+# → dist/ui-gauge.wasm (needs the wasm32-wasip2 target and peck-plugin)
 ```
 
-Drop the `.wasm` into `<dataDir>/plugins/ui-gauge.wasm` and restart, or
-install via the plugin registry (id `ui-gauge`).
+Install `dist/ui-gauge.wasm` from the Plugins screen, or through the plugin
+registry (id `ui-gauge`).
 
-## Upgrading from 0.2.x
+## Upgrading
 
-0.3.0 replaces the rubric/score/baseline model wholesale. The old
+1.0.0 runs on Peckboard's component plugin runtime; stored data (pages,
+feedback, screenshots, folder toggles) carries over unchanged. Generated
+pages render under Peckboard's plugin-page Content-Security-Policy: images,
+fonts and styles from other sites do not load (the generation prompt already
+asks for self-contained pages).
+
+0.3.0 replaced the rubric/score/baseline model wholesale. The old
 collections (categories, baselines, baseline images/html, evaluations)
 are deleted by a one-time sweep on the first timer tick after upgrade.
